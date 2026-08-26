@@ -1,0 +1,55 @@
+---
+title: "Invalidation and Cache Stampede"
+category: "eviction-and-invalidation"
+order: 2
+summary: "There are two hard problems in computer science: cache invalidation, naming things, and off-by-one errors. This is the first one."
+tags: ["invalidation", "stampede", "thundering-herd", "consistency"]
+---
+
+import Callout from "../../components/Callout.astro";
+
+Eviction removes entries because the cache is full. **Invalidation** removes (or refreshes) entries because they're *wrong* — the underlying data changed and the cached copy no longer reflects it.
+
+## Invalidation strategies
+
+- **TTL expiration** — the passive default: let it go stale after a fixed window (covered in the fundamentals topic). Simple, but correctness is delayed, not immediate.
+- **Explicit invalidation (write-path)** — when the origin data changes, the code that changes it also deletes or updates the corresponding cache key in the same transaction/request. Immediate and precise, but only as correct as every write path that remembers to do it.
+- **Event-driven invalidation** — the origin publishes a change event (e.g. a database change-data-capture stream, a message queue), and a consumer invalidates the affected cache keys. Decouples invalidation from every individual write path, at the cost of a small propagation delay and more moving parts.
+- **Version/tag-based invalidation** — instead of deleting one key, bump a version number or tag that's baked into every cache key for that data (`user:42:v3:profile`); old-versioned keys are simply never read again and eventually evicted naturally.
+
+```bash
+# Explicit invalidation: delete the cached copy right after the write that changed it
+UPDATE users SET display_name = 'New Name' WHERE id = 42;
+# then, in the same request:
+DEL user:42:profile
+```
+
+<Callout variant="warning" title="Explicit invalidation is easy to miss">
+Every code path that writes to the origin has to remember to also invalidate the cache — a background job, an admin tool, a data migration, a second service writing to the same table. Miss one and you get a cache that's confidently, silently wrong until its TTL finally expires.
+</Callout>
+
+## Cache stampede (a.k.a. thundering herd)
+
+A **cache stampede** happens when a popular key expires (or is invalidated) and a burst of concurrent requests all miss at once, all fall through to the origin simultaneously, and hammer it with duplicate, redundant work — sometimes badly enough to take the origin down, which is the opposite of what the cache was there to prevent.
+
+<Callout variant="definition" title="Why it's worse than a normal miss">
+A single miss costs one origin request. A stampede on a hot key can turn one expiration into thousands of simultaneous origin requests for the *exact same data* — all of which will get the same answer, so almost all of that load was wasted.
+</Callout>
+
+Common mitigations:
+
+- **Request coalescing (single-flight)** — the first request that misses acquires a lock and fetches from the origin; concurrent requests for the same key wait on that in-flight fetch instead of starting their own.
+- **Early/probabilistic refresh** — recompute a key's value slightly *before* it actually expires (proportional to how expensive it was to compute), so it never hits a hard, simultaneous expiration for everyone.
+- **Jittered TTLs** — add a small random offset to each TTL so a batch of keys set at the same time (e.g. from a cache warm-up) don't all expire in the same millisecond.
+- **Stale-while-revalidate** — keep serving the expired value to new requests while one background request refreshes it, instead of making every caller wait on (or trigger) a fresh fetch.
+
+```bash
+# Redis: a simple single-flight lock around a refresh
+SET refresh:user:42:profile 1 NX EX 10
+# only the request that successfully SETs (gets a non-nil reply) does the DB fetch;
+# everyone else waits briefly and re-reads the (soon-to-be-refreshed) cache key
+```
+
+<Callout variant="example" title="Jitter in one line">
+Instead of `EX 300` for every key, use `EX (300 + random(0, 30))`. A thundering herd of a thousand keys set at the exact same second now expires spread across a 30-second window instead of all at once.
+</Callout>

@@ -1,0 +1,52 @@
+---
+title: "What Is a Cache?"
+category: "fundamentals"
+order: 1
+summary: "A small, fast copy of data kept closer to where it's needed, so most requests never have to pay the cost of the slow path."
+tags: ["caching", "fundamentals", "latency"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import CacheHierarchyDiagram from "../../components/diagrams/CacheHierarchyDiagram.tsx";
+
+A cache is a smaller, faster store that holds a copy of data normally kept somewhere slower — a database, a filesystem, another service, or the result of an expensive computation. The bet a cache makes is simple: most systems re-request the same small set of "hot" data far more often than they request everything else, so keeping that hot subset somewhere fast pays for itself many times over.
+
+Every cache trades one resource for another: it spends memory (usually more expensive and more limited than disk) to save time (latency) and to save load on whatever sits behind it. That trade is only worth it if the data is actually reused — caching something nobody asks for twice is pure overhead.
+
+<FigurePanel number={1} caption="The same request, with and without a cache hit">
+  <CacheHierarchyDiagram client:visible />
+</FigurePanel>
+
+## Hits, misses, and why the difference matters
+
+A **cache hit** means the requested value was found in the cache — the request is satisfied without touching the slower system behind it. A **cache miss** means it wasn't, so the request has to fall through to the origin (database, API, disk), and typically the result is then written into the cache so the *next* request for that key is a hit.
+
+<Callout variant="definition" title="Hit ratio">
+The fraction of requests served from the cache: `hits / (hits + misses)`. A cache that's rarely hit is barely worth having — the whole value of a cache scales with how often data gets reused before it changes or expires.
+</Callout>
+
+## Why caching works: locality
+
+Caching is effective because real workloads exhibit **locality**:
+
+- **Temporal locality** — data accessed recently is likely to be accessed again soon (a viral post, a logged-in user's own profile).
+- **Spatial locality** — data near what was just accessed is likely to be accessed next (adjacent rows, related records fetched together).
+
+Without locality, a cache just adds a layer of indirection with no payoff — every request would be a miss, and you'd pay for the origin lookup *plus* the cache lookup.
+
+<Callout variant="example" title="Everyday caches, not just Redis">
+CPUs have L1/L2/L3 caches between the processor and RAM. Browsers cache images and scripts locally. DNS resolvers cache lookups. A CDN caches static assets near users. An application cache (Redis, Memcached) sits between your app and your database. Same idea, different layer, different latency numbers — memory access is nanoseconds, an in-memory cache like Redis is roughly sub-millisecond over the network, and a database round trip is usually tens of milliseconds or more.
+</Callout>
+
+## What makes something worth caching
+
+Good candidates for caching share a few traits:
+
+1. **Read-heavy relative to writes** — data read far more often than it changes.
+2. **Expensive to (re)compute or fetch** — a complex join, an aggregation, an external API call.
+3. **Tolerant of some staleness** — the application can live with data being a few seconds (or minutes) old.
+
+<Callout variant="warning" title="Caching adds a second source of truth">
+The moment you cache something, you have two copies of it: the original and the cached copy. Every caching decision is really a decision about how those two copies are allowed to drift apart, and for how long — which is the whole subject of the next few topics.
+</Callout>

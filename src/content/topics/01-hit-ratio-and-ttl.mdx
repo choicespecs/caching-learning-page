@@ -1,0 +1,55 @@
+---
+title: "Hit Ratio, TTL, and Staleness"
+category: "fundamentals"
+order: 2
+summary: "The two numbers that decide whether a cache is actually helping — how often it's hit, and how long it's allowed to hold onto an answer."
+tags: ["ttl", "expiration", "metrics", "staleness"]
+---
+
+import Callout from "../../components/Callout.astro";
+
+A cache is only as good as its **hit ratio**, and a cache is only as *safe* as its **expiration policy**. Get either wrong and the cache either isn't helping or is actively lying to your application.
+
+## Hit ratio: the health metric
+
+```
+hit ratio = hits / (hits + misses)
+```
+
+A hit ratio near 0 means the cache is mostly overhead — you're paying for a lookup that almost always fails and falls through anyway. A hit ratio near 1 means almost every request is served fast, but it's worth asking *why*: is the data genuinely hot, or is the cache holding data so long that it's serving stale answers nobody would want if they knew?
+
+<Callout variant="definition" title="Cold cache vs. warm cache">
+A cache is "cold" right after startup or a flush — every key is a guaranteed miss until it's been requested once. A "warm" cache has already been populated with the working set. Deploys and restarts that wipe the cache cause a temporary hit-ratio dip and a load spike on the origin — see cache warming in the scaling topic.
+</Callout>
+
+## TTL: how long an answer stays valid
+
+A **time-to-live (TTL)** is how long a cached entry is allowed to live before it's treated as expired, regardless of whether it was ever explicitly invalidated. TTL is the simplest, most common answer to "how stale can this get?" — set it once per key (or key pattern) and let time do the invalidation.
+
+```bash
+# Redis: cache a value with a 5-minute expiration
+SET user:42:profile "{...}" EX 300
+
+# Check remaining TTL
+TTL user:42:profile
+```
+
+Picking a TTL is a genuine trade-off:
+
+- **Too short** → low hit ratio, more load on the origin, because entries expire before they're reused.
+- **Too long** → stale data served with confidence, sometimes long after the source of truth has changed.
+
+<Callout variant="example" title="TTL by data shape">
+A stock ticker price might get a TTL of 1 second. A user's display name might get 10 minutes. A country's list of currencies might get a day. The right TTL tracks how often the *underlying data* actually changes, not a single global default.
+</Callout>
+
+## Absolute vs. sliding expiration
+
+- **Absolute TTL** — expires at a fixed point in time from when it was set, no matter how often it's read afterward.
+- **Sliding expiration** — the TTL resets on every access, so frequently-read keys stay cached indefinitely and only cold keys expire.
+
+Sliding expiration keeps hot data hot but can mean a key effectively never expires if it's popular enough — usually paired with a hard ceiling to force eventual refresh.
+
+<Callout variant="warning" title="TTL is not a substitute for invalidation">
+TTL bounds *how wrong* a cache can be, but it doesn't make it *right* the moment the underlying data changes — for that window, stale data is served on purpose. If correctness matters immediately (a price after a flash sale ends, a permission after a revoke), you need active invalidation, not just a short TTL. That's the next topic.
+</Callout>

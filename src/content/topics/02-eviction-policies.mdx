@@ -1,0 +1,55 @@
+---
+title: "Eviction Policies"
+category: "eviction-and-invalidation"
+order: 1
+summary: "A cache is finite. When it's full and something new needs to fit, an eviction policy decides what gets thrown away — and the choice changes the hit ratio."
+tags: ["lru", "lfu", "fifo", "eviction"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import EvictionDiagram from "../../components/diagrams/EvictionDiagram.tsx";
+
+Memory is finite, so a cache has a fixed capacity. Once it's full, adding a new entry means removing an old one — and *which* one you remove is what an eviction policy decides. There's no universally best policy; each makes a different bet about which entries are least likely to be needed again soon.
+
+<FigurePanel number={2} caption="The same access sequence, three eviction policies, three different outcomes">
+  <EvictionDiagram client:visible />
+</FigurePanel>
+
+## LRU — Least Recently Used
+
+Evicts whichever entry hasn't been accessed for the longest time. The intuition is temporal locality: if something hasn't been touched in a while, it's a reasonable bet it won't be touched again soon either.
+
+```bash
+# Redis: configure the whole instance to evict least-recently-used keys under memory pressure
+CONFIG SET maxmemory-policy allkeys-lru
+```
+
+LRU is the default assumption in most caching libraries because it's cheap to approximate and works well for typical access patterns. Its weak spot is a big one-time scan (a batch job reading millions of keys once) that can flush out a cache's entire useful working set, even though none of those keys will be read again soon.
+
+## LFU — Least Frequently Used
+
+Evicts whichever entry has been accessed the fewest times, regardless of *when*. This protects consistently popular keys from being evicted by a burst of one-off reads, which is exactly the case LRU handles badly.
+
+```bash
+# Redis: evict least-frequently-used keys instead
+CONFIG SET maxmemory-policy allkeys-lfu
+```
+
+The trade-off: LFU can be slow to adapt when access patterns genuinely shift, since an old, high-frequency key can outlive its usefulness and still look "important" by the numbers.
+
+## FIFO — First In, First Out
+
+Evicts whichever entry was inserted first, ignoring access patterns entirely. It's the cheapest policy to implement — a plain queue — but it can evict something that was just read a moment ago if it happened to be inserted early.
+
+<Callout variant="example" title="No policy dominates in general">
+Run the same access sequence against LRU, LFU, and FIFO in the figure above — they evict different keys and end up with different hit ratios. The "best" policy is a property of the workload, not a universal ranking. This is also why production caches (like Redis) let you configure the policy per deployment rather than baking one in.
+</Callout>
+
+## Random and TTL-based eviction
+
+Some caches just evict at random under memory pressure — surprisingly competitive in practice, since it avoids pathological worst cases that a deterministic policy can be tricked into. Others evict whatever has the shortest remaining TTL first, on the theory that it was going to expire soonest anyway.
+
+<Callout variant="warning" title="Eviction is not the same as invalidation">
+Eviction happens because the cache is *full* and needs room. Invalidation happens because a value is *wrong* and needs to be removed regardless of memory pressure. A key can be evicted while still perfectly valid, and a key can be invalid while there's plenty of free memory to keep it around. Don't conflate the two — the next topic is entirely about invalidation.
+</Callout>

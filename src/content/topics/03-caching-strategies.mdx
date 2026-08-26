@@ -1,0 +1,63 @@
+---
+title: "Caching Strategies"
+category: "architecture-and-patterns"
+order: 1
+summary: "Cache-aside, read-through, write-through, write-behind — the same three players (app, cache, database) wired together four different ways, each with its own trade-off."
+tags: ["cache-aside", "write-through", "write-behind", "patterns"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import CachingPatternDiagram from "../../components/diagrams/CachingPatternDiagram.tsx";
+
+There are only a handful of ways to wire a cache in front of a database, and almost every real system is some combination of these four. The differences come down to two questions: **who is responsible for talking to the database** (the app, or the cache library itself), and **when does a write reach the database** (immediately, or later)?
+
+<FigurePanel number={3} caption="Four patterns for wiring a cache into the read/write path">
+  <CachingPatternDiagram client:visible />
+</FigurePanel>
+
+## Cache-aside (lazy loading)
+
+The application code owns the logic: check the cache, and only go to the database on a miss, then populate the cache for next time. This is the most common pattern because it requires nothing special from the cache itself — any key/value store works.
+
+```python
+def get_user(user_id):
+    value = cache.get(f"user:{user_id}")
+    if value is None:
+        value = db.query("SELECT * FROM users WHERE id = %s", user_id)
+        cache.set(f"user:{user_id}", value, ex=300)
+    return value
+```
+
+<Callout variant="definition" title="Why 'aside'">
+The cache sits beside the main data path, not underneath it — the application explicitly decides when to consult it. Contrast with read-through, where the cache itself hides the database from the app entirely.
+</Callout>
+
+## Read-through
+
+The application only ever talks to the cache; the cache is configured with a loader function and is responsible for fetching from the database on a miss. Functionally similar to cache-aside, but the miss-handling logic lives in the caching layer instead of being duplicated across every call site.
+
+## Write-through
+
+Every write goes to the cache first, and the cache synchronously writes it to the database before acknowledging the write back to the app. Cache and database are never out of sync, but every write is exactly as slow as the underlying database write — the cache adds no write latency benefit here, only read benefit afterward.
+
+## Write-behind (write-back)
+
+Every write goes to the cache, which acknowledges immediately and queues the write to be flushed to the database asynchronously, often batched. Writes feel fast, and batching can reduce database load significantly — but there's a window where the cache is the only place holding the true value, so a crash before the flush can lose data.
+
+<Callout variant="warning" title="Write-behind needs a durability story">
+If the cache process dies before a queued write is flushed, that write is gone unless the queue itself is durable (e.g. persisted to disk or backed by a message log). Don't reach for write-behind purely for its lower write latency without also deciding what "durable enough" means for that data.
+</Callout>
+
+## Choosing between them
+
+| Pattern | Read path | Write path | Best for |
+| --- | --- | --- | --- |
+| Cache-aside | App checks cache, falls back to DB | Direct to DB (cache invalidated separately) | Most general-purpose caching |
+| Read-through | Cache handles miss internally | Direct to DB (cache invalidated separately) | Simplifying repeated read logic |
+| Write-through | Cache checked first | Cache → DB, synchronously | Strong read/write consistency |
+| Write-behind | Cache checked first | Cache now, DB later, async | Write-heavy workloads tolerant of a durability window |
+
+<Callout variant="example" title="Mixing patterns is normal">
+A single system often uses cache-aside for reads and a separate explicit-invalidation step on writes (from the previous topic) rather than write-through — it's simpler to reason about and doesn't require the cache library to understand your database schema.
+</Callout>

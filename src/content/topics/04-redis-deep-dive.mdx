@@ -1,0 +1,79 @@
+---
+title: "Redis Deep Dive"
+category: "scaling-and-operations"
+order: 1
+summary: "The default answer to 'what should I use as a cache' — an in-memory data structure server, single-threaded by design, with real data types and optional persistence."
+tags: ["redis", "data-structures", "persistence"]
+---
+
+import Callout from "../../components/Callout.astro";
+
+Redis is the most common answer to "what should I use as a cache," but it's more than a key/value store — it's an in-memory data structure server. Understanding what that means (and where it differs from a plain cache) explains most of its behavior.
+
+## Real data structures, not just strings
+
+Where a simpler cache stores opaque blobs, Redis natively understands several structures, each with its own commands:
+
+```bash
+# String — the simplest case, what most caches offer
+SET session:abc123 "user_id=42" EX 1800
+
+# Hash — a set of fields, useful for caching a whole object without a full read/write of it
+HSET user:42 name "Ada" plan "pro" last_login "2026-08-20"
+HGET user:42 name
+
+# List — ordered, good for a recent-activity feed or a simple queue
+LPUSH recent:user:42 "viewed:product:9"
+LRANGE recent:user:42 0 9
+
+# Set — unique members, fast membership checks
+SADD user:42:roles "admin" "billing"
+SISMEMBER user:42:roles "admin"
+
+# Sorted set — unique members ordered by a score, ideal for leaderboards and rate limiting
+ZADD leaderboard 1500 "player:7"
+ZREVRANGE leaderboard 0 9 WITHSCORES
+```
+
+<Callout variant="example" title="Why this matters for caching">
+Caching a hash lets you update or read a single field (`HGET user:42 name`) without serializing and deserializing an entire JSON blob for every access — a meaningful cost saving for large, frequently-partially-read objects.
+</Callout>
+
+## Single-threaded by design
+
+Redis's core command execution is single-threaded — one command runs to completion before the next starts. That sounds like a limitation, but it buys two things: every command is atomic with no locking needed, and there's no risk of race conditions between two clients' commands interleaving mid-operation. Throughput instead comes from Redis being *fast per command* (in-memory, simple data structures) and from running multiple Redis processes (sharding, replicas) rather than multiple threads in one process.
+
+<Callout variant="warning" title="One slow command blocks everyone">
+Because it's single-threaded, a single expensive command (an unbounded `KEYS *` scan, a huge `SORT`, deleting a massive collection synchronously) blocks every other client until it finishes. Use `SCAN` instead of `KEYS` in production, and prefer `UNLINK` over `DEL` for large keys so the actual memory reclaim happens on a background thread.
+</Callout>
+
+## Persistence: a cache that can survive a restart
+
+Pure in-memory caches lose everything on restart. Redis optionally persists to disk two ways, which can be combined:
+
+- **RDB (snapshotting)** — periodic point-in-time snapshots of the whole dataset. Compact and fast to reload, but you lose everything since the last snapshot if the process crashes.
+- **AOF (append-only file)** — every write command is logged as it happens, replayed on restart. Much less data loss (configurable down to "at most one second"), but a larger file and slower to reload.
+
+```bash
+# redis.conf — snapshot if at least 100 keys changed in 60 seconds
+save 60 100
+
+# redis.conf — enable the append-only log, fsync roughly once per second
+appendonly yes
+appendfsync everysec
+```
+
+<Callout variant="definition" title="Cache vs. primary datastore">
+Even with persistence enabled, Redis is usually still treated as a *cache* — a fast, potentially-lossy copy of data whose source of truth lives elsewhere (a real database) — rather than the primary datastore, unless a team deliberately chooses Redis itself as the system of record and accepts its durability/persistence trade-offs for that use case.
+</Callout>
+
+## Eviction and expiration in practice
+
+Redis supports the eviction policies from the earlier topic directly via configuration:
+
+```bash
+CONFIG SET maxmemory 2gb
+CONFIG SET maxmemory-policy allkeys-lru   # or allkeys-lfu, volatile-ttl, noeviction, ...
+```
+
+`noeviction` (the default) simply rejects writes once `maxmemory` is hit — appropriate when Redis is being used as more than a disposable cache and silent data loss via eviction would be worse than a write erroring out.

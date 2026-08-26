@@ -1,0 +1,51 @@
+---
+title: "Cache Placement & Topology"
+category: "architecture-and-patterns"
+order: 2
+summary: "A cache can live in the browser, on a CDN edge node, inside your process, or as its own service — each placement trades hit ratio, consistency, and blast radius differently."
+tags: ["cdn", "local-cache", "distributed-cache", "topology"]
+---
+
+import Callout from "../../components/Callout.astro";
+
+"Add a cache" is really a question of *where*. Caches exist at every layer of a system, and each layer makes a different trade-off between how close (fast) it is and how widely (consistently) it's shared.
+
+## Client-side cache
+
+Lives in the browser or mobile app — `Cache-Control` headers, `localStorage`, an in-app image cache. Zero network cost on a hit, but every client has its own copy, so invalidating it means either waiting out a TTL or shipping a cache-busting change (a new asset hash, a version query param).
+
+## CDN / edge cache
+
+A network of geographically distributed servers caches responses (usually static assets, sometimes whole API responses) close to users. Cuts latency by serving from a nearby point-of-presence instead of a single origin data center, and shields the origin from most traffic entirely.
+
+```
+Cache-Control: public, max-age=86400, stale-while-revalidate=3600
+```
+
+<Callout variant="example" title="stale-while-revalidate">
+This header tells the CDN: serve the cached copy for 86,400 seconds, and even after that, keep serving the (now stale) copy for up to another 3,600 seconds while fetching a fresh one in the background — the same stale-while-revalidate idea from the invalidation topic, expressed as an HTTP contract.
+</Callout>
+
+## Application-local (in-process) cache
+
+A cache living in the same process as the application — a plain in-memory map, or a library like Caffeine or `functools.lru_cache`. Extremely fast (no network hop at all) but private to that one process: in a fleet of ten app servers, that's ten independent, possibly inconsistent copies, and the cache is wiped every time the process restarts.
+
+## Distributed / remote cache
+
+A shared cache service — Redis, Memcached — that every application instance talks to over the network. One shared copy means consistent answers across the whole fleet and survives individual app restarts, at the cost of a network round trip on every access (still far cheaper than hitting the database).
+
+<Callout variant="definition" title="Local vs. distributed, the actual trade-off">
+Local cache: fastest, but N inconsistent copies and no protection when a process restarts. Distributed cache: one network hop slower, but one consistent copy shared and surviving across the whole fleet. Many systems use both — a small local cache in front of a distributed one — see multi-tier caching in the scaling topic.
+</Callout>
+
+## Reverse proxy cache
+
+Sits in front of a fleet of application servers (Varnish, Nginx, a load balancer with caching enabled) and caches whole HTTP responses before they ever reach an app server. Good for cacheable, mostly-anonymous traffic (public pages, API responses that don't vary per user); less useful once responses are heavily personalized.
+
+## Putting it together
+
+A real request often passes through several of these in sequence: browser cache → CDN edge cache → reverse proxy → application-local cache → distributed cache → database. Each layer only has to do work when every faster layer in front of it missed.
+
+<Callout variant="warning" title="More layers, more places to be wrong">
+Every layer you add is another place a stale or incorrect value can hide, and another thing to invalidate when data changes. Add caching layers where the hit ratio and latency numbers justify it — not by default at every layer just because you can.
+</Callout>

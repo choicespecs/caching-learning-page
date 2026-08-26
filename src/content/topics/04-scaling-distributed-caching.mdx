@@ -1,0 +1,71 @@
+---
+title: "Scaling & Distributed Caching"
+category: "scaling-and-operations"
+order: 2
+summary: "One cache server runs out of memory and out of throughput eventually. Consistent hashing, replication, and multi-tier caching are how you scale past that."
+tags: ["consistent-hashing", "redis-cluster", "replication", "multi-tier"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import ConsistentHashingDiagram from "../../components/diagrams/ConsistentHashingDiagram.tsx";
+
+A single cache instance eventually runs out of two things: memory to hold the working set, and network/CPU throughput to serve every request. Scaling a cache means spreading both the data and the load across multiple nodes — which introduces a new problem: given a key, which node has it?
+
+## Sharding with modulo hashing (and why it breaks)
+
+The naive approach: `node = hash(key) % node_count`. It's simple and spreads keys evenly, but it has a fatal flaw — change `node_count` (add or remove a single node) and the remainder changes for almost every key, meaning almost every key now maps to a different node than before.
+
+<FigurePanel number={4} caption="Adding one cache node: modulo hashing vs. consistent hashing">
+  <ConsistentHashingDiagram client:visible />
+</FigurePanel>
+
+That's catastrophic for a cache: it means adding one node to relieve load instead causes a near-total cache miss storm, because every client now looks for its keys on the "wrong" node — precisely the moment the origin database is least prepared for a flood of misses.
+
+## Consistent hashing
+
+Consistent hashing places both nodes and keys on the same conceptual ring (a hash space, e.g. 0 to 2³²-1), and assigns each key to the next node clockwise from it. Adding or removing a node only affects the keys in the arc immediately next to it — every other key's owner is untouched, so scaling the cluster causes a small, localized reshuffle instead of a near-total one.
+
+```
+# Conceptually: pick a node for a key
+angle = hash(key) mod RING_SIZE
+owner = first node whose position >= angle, wrapping around
+```
+
+<Callout variant="definition" title="Virtual nodes">
+In practice, each physical node is placed on the ring multiple times (as many "virtual nodes"), not just once. This smooths out uneven key distribution that would otherwise happen from a small number of real nodes landing at unlucky, unevenly-spaced positions.
+</Callout>
+
+## Redis Cluster
+
+Redis's built-in clustering doesn't use a ring directly — it splits the key space into 16,384 fixed **hash slots**, and each node in the cluster owns a subset of those slots. Clients (or a proxy) route each command to the node that owns the relevant key's slot. Adding a node means migrating some slots (and their keys) to it — a controlled, incremental move rather than a full reshuffle.
+
+```bash
+redis-cli --cluster create \
+  10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379 \
+  --cluster-replicas 1
+```
+
+<Callout variant="example" title="Hash tags">
+Redis Cluster hashes only the part of a key inside `{curly braces}` if present, e.g. `{user:42}:profile` and `{user:42}:settings` are guaranteed to land on the same slot (and thus the same node) — necessary for multi-key operations that Redis requires to live on one node.
+</Callout>
+
+## Replication
+
+Each cache node can have one or more replicas holding a copy of its data, for two reasons: surviving a node failure without losing the cached data, and offloading read traffic across replicas. This is the same synchronous-vs-asynchronous trade-off covered for databases — Redis replication is asynchronous by default, so a replica can be a moment behind its primary.
+
+<Callout variant="warning" title="A cache miss storm is still possible with replicas">
+Replication protects against losing a *node*, not against losing the whole *cluster's* cache contents on a coordinated restart or a bad deploy. Cache warming (below) matters regardless of how replicated the cluster is.
+</Callout>
+
+## Multi-tier caching
+
+Many high-scale systems combine a small, very fast local (in-process) cache in front of the larger shared distributed cache: check the local cache first (no network hop), fall back to the distributed cache (one network hop, still shared and consistent across the fleet), and only then fall back to the origin. The local tier absorbs the hottest fraction of traffic; the distributed tier keeps the fleet consistent for everything else.
+
+## Cache warming
+
+After a deploy, a cluster failover, or scaling out a new node, a cache (or the slots newly assigned to a node) starts cold — the first wave of requests for any key it now owns is a guaranteed miss, arriving right as the system is least stable. **Cache warming** pre-populates the cache proactively (replaying recent traffic, pre-loading known-hot keys from a snapshot) before it takes live traffic, avoiding a load spike against the origin at exactly the wrong moment.
+
+## Monitoring what actually matters
+
+The signals worth alerting on for a production cache: hit ratio (a sudden drop usually means an invalidation bug, a bad deploy, or a cold node), memory usage relative to `maxmemory` (approaching it triggers eviction, or write rejection under `noeviction`), eviction rate (evictions happening under normal operation, not just memory pressure spikes, means the cache is undersized for its working set), and command latency (a rising p99 often signals a single expensive command blocking the single-threaded event loop, or a node under network saturation).
